@@ -24,6 +24,34 @@ interface Rider {
 const inr = (n: number) =>
   `₹${Number(n ?? 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
 
+const ist = (d?: string | number | null) =>
+  !d
+    ? '—'
+    : new Date(d).toLocaleString('en-IN', {
+        timeZone: 'Asia/Kolkata',
+        day: '2-digit',
+        month: 'short',
+        year: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+
+// One row of the wallet passbook — same shape as the partner passbook
+// (partners/[id] WalletTab): When, Type, Reason, Amount, Balance.
+interface WalletTxn {
+  id: string;
+  type: string;
+  amount: number;
+  balanceAfter?: number | null;
+  reason?: string | null;
+  createdAt?: string | number | null;
+}
+
+interface WalletDetail {
+  balance: number;
+  transactions: WalletTxn[];
+}
+
 export default function RidersPage() {
   const [riders, setRiders] = useState<Rider[]>([]);
   const [loading, setLoading] = useState(true);
@@ -56,6 +84,12 @@ export default function RidersPage() {
   const [adjustAmount, setAdjustAmount] = useState('');
   const [adjustReason, setAdjustReason] = useState('');
   const [adjusting, setAdjusting] = useState(false);
+
+  // Wallet detail modal (passbook)
+  const [walletModal, setWalletModal] = useState<Rider | null>(null);
+  const [walletDetail, setWalletDetail] = useState<WalletDetail | null>(null);
+  const [walletLoading, setWalletLoading] = useState(false);
+  const [walletError, setWalletError] = useState<string | null>(null);
 
   const fetchRiders = useCallback(async () => {
     setLoading(true);
@@ -186,6 +220,41 @@ export default function RidersPage() {
     finally { setAdjusting(false); }
   }
 
+  // Professional balance colour: green when the company owes the rider,
+  // red when the rider owes us, muted grey at exactly zero.
+  const walletBalanceClass = (balance?: number) =>
+    typeof balance !== 'number'
+      ? 'text-slate-400'
+      : balance > 0
+        ? 'text-green-700'
+        : balance < 0
+          ? 'text-red-600'
+          : 'text-slate-500';
+
+  // Wallet detail (passbook) — fetched lazily, only when the modal opens.
+  // Needs the backend endpoint GET /admin/riders/:riderId/wallet, which does
+  // not exist yet: until it lands, the modal shows the pending-endpoint note.
+  async function openWallet(rider: Rider) {
+    setWalletModal(rider);
+    setWalletDetail(null);
+    setWalletError(null);
+    setWalletLoading(true);
+    try {
+      const rid = rider.userId || rider.id!;
+      const res = await apiRequest<WalletDetail>(`/admin/riders/${rid}/wallet`);
+      setWalletDetail({ balance: res.balance ?? 0, transactions: res.transactions || [] });
+    } catch (e: any) {
+      const msg = String(e.message || 'Something went wrong');
+      setWalletError(
+        msg.includes('404')
+          ? 'The wallet detail endpoint is not live on the backend yet — GET /admin/riders/:id/wallet still needs to be built.'
+          : msg
+      );
+    } finally {
+      setWalletLoading(false);
+    }
+  }
+
   const filtered = riders.filter((r) => {
     const q = search.toLowerCase();
     return !q || r.name?.toLowerCase().includes(q) || (r.phone || r.phoneNumber || '').includes(q) || (r.city || '').toLowerCase().includes(q);
@@ -257,13 +326,13 @@ export default function RidersPage() {
                       </span>
                     </td>
                     <td className="px-4 py-3">
-                      {typeof r.walletBalance === 'number' ? (
-                        <span className={`font-semibold tabular-nums ${r.walletBalance < 0 ? 'text-red-600' : 'text-slate-800'}`}>
-                          {inr(r.walletBalance)}
-                        </span>
-                      ) : (
-                        <span className="text-slate-400">—</span>
-                      )}
+                      <button
+                        onClick={() => openWallet(r)}
+                        title="Wallet details"
+                        className={`font-semibold tabular-nums hover:underline ${walletBalanceClass(r.walletBalance)}`}
+                      >
+                        {typeof r.walletBalance === 'number' ? inr(r.walletBalance) : '—'}
+                      </button>
                     </td>
                     <td className="px-4 py-3">
                       <div className="flex flex-col gap-1">
@@ -461,14 +530,88 @@ export default function RidersPage() {
           </div>
         </Modal>
       )}
+
+      {/* Wallet Detail Modal — passbook, mirrors the partner WalletTab */}
+      {walletModal && (
+        <Modal title={`Wallet — ${walletModal.name}`} onClose={() => setWalletModal(null)} wide>
+          <div className="mb-4">
+            <div className="text-xs font-medium text-slate-500">Current balance</div>
+            {(() => {
+              const b = walletDetail?.balance ?? walletModal.walletBalance;
+              return (
+                <div className={`text-2xl font-bold tabular-nums ${walletBalanceClass(b)}`}>
+                  {typeof b === 'number' ? inr(b) : '—'}
+                </div>
+              );
+            })()}
+            <p className="text-xs text-slate-500 mt-1">
+              Green means we owe the rider, red means the rider owes us.
+            </p>
+          </div>
+          {walletError && (
+            <div className="mb-4 bg-amber-50 border border-amber-200 text-amber-700 text-xs rounded-lg px-3 py-2">
+              {walletError}
+            </div>
+          )}
+          {!walletError && (
+            <>
+              <h3 className="font-bold text-slate-800">Passbook</h3>
+              <p className="text-xs text-slate-500 mb-2">Last 50 movements, newest first.</p>
+              {walletLoading ? (
+                <div className="flex items-center justify-center h-24 text-slate-400 text-sm">Loading...</div>
+              ) : walletDetail && walletDetail.transactions.length === 0 ? (
+                <div className="py-8 text-sm text-slate-500 text-center">Nothing yet.</div>
+              ) : walletDetail ? (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-sm">
+                    <thead className="bg-slate-50 text-slate-500 text-xs uppercase">
+                      <tr>
+                        <th className="text-left px-3 py-2 font-semibold">When</th>
+                        <th className="text-left px-3 py-2 font-semibold">Type</th>
+                        <th className="text-left px-3 py-2 font-semibold">Reason</th>
+                        <th className="text-right px-3 py-2 font-semibold">Amount</th>
+                        <th className="text-right px-3 py-2 font-semibold">Balance</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {walletDetail.transactions.map((t) => (
+                        <tr key={t.id}>
+                          <td className="px-3 py-2 text-slate-500 whitespace-nowrap">{ist(t.createdAt)}</td>
+                          <td className="px-3 py-2 text-slate-700 capitalize">{t.type.replace(/_/g, ' ')}</td>
+                          <td className="px-3 py-2 text-slate-500">{t.reason || '—'}</td>
+                          <td className={`px-3 py-2 text-right font-semibold tabular-nums ${t.amount > 0 ? 'text-green-700' : 'text-slate-800'}`}>
+                            {t.amount > 0 ? '+' : '−'} {inr(Math.abs(t.amount))}
+                          </td>
+                          <td className="px-3 py-2 text-right text-slate-500 tabular-nums">
+                            {typeof t.balanceAfter === 'number' ? inr(t.balanceAfter) : '—'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : null}
+            </>
+          )}
+          <div className="flex gap-2 justify-end mt-4">
+            <button onClick={() => setWalletModal(null)} className="px-4 py-2 text-sm text-slate-600 hover:bg-slate-100 rounded-lg">Close</button>
+            <button
+              onClick={() => { setWalletModal(null); setAdjustModal(walletModal); }}
+              className="px-4 py-2 text-sm bg-teal-600 text-white rounded-lg hover:bg-teal-700"
+            >
+              Adjust wallet
+            </button>
+          </div>
+        </Modal>
+      )}
     </div>
   );
 }
 
-function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
+function Modal({ title, onClose, children, wide }: { title: string; onClose: () => void; children: React.ReactNode; wide?: boolean }) {
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40">
-      <div className="bg-white rounded-xl shadow-xl w-full max-w-md p-6">
+      <div className={`bg-white rounded-xl shadow-xl w-full ${wide ? 'max-w-2xl' : 'max-w-md'} p-6`}>
         <div className="flex items-center justify-between mb-4">
           <h3 className="font-semibold text-slate-800">{title}</h3>
           <button onClick={onClose} className="text-slate-400 hover:text-slate-600 text-xl leading-none">×</button>
