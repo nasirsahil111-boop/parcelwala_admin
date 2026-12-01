@@ -16,7 +16,13 @@ interface Rider {
   vehicleNumber?: string;
   kycStatus?: string;
   isSuspended?: boolean;
+  // Wallet balance comes from the backend (GET /admin/riders). Absent until
+  // the backend attaches it — the table renders '—' in that case.
+  walletBalance?: number;
 }
+
+const inr = (n: number) =>
+  `₹${Number(n ?? 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
 
 export default function RidersPage() {
   const [riders, setRiders] = useState<Rider[]>([]);
@@ -44,6 +50,12 @@ export default function RidersPage() {
   const [bonusAmount, setBonusAmount] = useState('');
   const [bonusNote, setBonusNote] = useState('');
   const [sendingBonus, setSendingBonus] = useState(false);
+
+  // Wallet adjust modal
+  const [adjustModal, setAdjustModal] = useState<Rider | null>(null);
+  const [adjustAmount, setAdjustAmount] = useState('');
+  const [adjustReason, setAdjustReason] = useState('');
+  const [adjusting, setAdjusting] = useState(false);
 
   const fetchRiders = useCallback(async () => {
     setLoading(true);
@@ -130,6 +142,50 @@ export default function RidersPage() {
     finally { setSendingBonus(false); }
   }
 
+  // Manual wallet adjustment — mirrors the partner wallet adjust
+  // (partners/[id] WalletTab). Needs the backend endpoint
+  // POST /admin/riders/:riderId/wallet, which does not exist yet: until it
+  // lands, the call 404s and the alert below says so.
+  async function adjustWallet(sign: 1 | -1) {
+    if (!adjustModal) return;
+    const value = Number(adjustAmount);
+    if (!(value > 0)) {
+      alert('Enter an amount above 0');
+      return;
+    }
+    if (!adjustReason.trim()) {
+      alert('A reason is required — it goes on the ledger row');
+      return;
+    }
+    if (
+      !confirm(
+        `${sign > 0 ? 'Add' : 'Remove'} ${inr(value)} ${sign > 0 ? 'to' : 'from'} ${adjustModal.name}'s wallet?\n\nReason: ${adjustReason.trim()}`
+      )
+    )
+      return;
+    setAdjusting(true);
+    try {
+      const rid = adjustModal.userId || adjustModal.id!;
+      const res = await apiRequest<{ before: number; after: number }>(
+        `/admin/riders/${rid}/wallet`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ amount: sign * value, reason: adjustReason.trim() }),
+        }
+      );
+      if (typeof res?.after === 'number') alert(`Done. Balance is now ${inr(res.after)}.`);
+      else alert('Done.');
+      setAdjustModal(null); setAdjustAmount(''); setAdjustReason('');
+      fetchRiders();
+    } catch (e: any) {
+      const msg = String(e.message || 'Something went wrong');
+      alert(msg.includes('404')
+        ? `${msg}\n\nThe wallet-adjust endpoint is not live on the backend yet — POST /admin/riders/:id/wallet still needs to be built.`
+        : msg);
+    }
+    finally { setAdjusting(false); }
+  }
+
   const filtered = riders.filter((r) => {
     const q = search.toLowerCase();
     return !q || r.name?.toLowerCase().includes(q) || (r.phone || r.phoneNumber || '').includes(q) || (r.city || '').toLowerCase().includes(q);
@@ -180,7 +236,7 @@ export default function RidersPage() {
             <table className="w-full text-sm">
               <thead className="bg-slate-50 border-b border-slate-100">
                 <tr>
-                  {['Name', 'Phone', 'City', 'Vehicle', 'KYC', 'Status', 'Actions'].map(h => (
+                  {['Name', 'Phone', 'City', 'Vehicle', 'KYC', 'Wallet', 'Status', 'Actions'].map(h => (
                     <th key={h} className="px-4 py-3 text-left text-xs font-semibold text-slate-500 uppercase tracking-wide">{h}</th>
                   ))}
                 </tr>
@@ -199,6 +255,15 @@ export default function RidersPage() {
                       <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${kycBadge(r.kycStatus)}`}>
                         {r.kycStatus || 'pending'}
                       </span>
+                    </td>
+                    <td className="px-4 py-3">
+                      {typeof r.walletBalance === 'number' ? (
+                        <span className={`font-semibold tabular-nums ${r.walletBalance < 0 ? 'text-red-600' : 'text-slate-800'}`}>
+                          {inr(r.walletBalance)}
+                        </span>
+                      ) : (
+                        <span className="text-slate-400">—</span>
+                      )}
                     </td>
                     <td className="px-4 py-3">
                       <div className="flex flex-col gap-1">
@@ -227,6 +292,10 @@ export default function RidersPage() {
                         <button onClick={() => setBonusModal(r)}
                           className="text-xs px-2.5 py-1 bg-purple-50 text-purple-600 rounded-lg hover:bg-purple-100 transition">
                           Bonus
+                        </button>
+                        <button onClick={() => setAdjustModal(r)}
+                          className="text-xs px-2.5 py-1 bg-teal-50 text-teal-600 rounded-lg hover:bg-teal-100 transition">
+                          Adjust
                         </button>
                       </div>
                     </td>
@@ -350,6 +419,44 @@ export default function RidersPage() {
             <button onClick={creditBonus} disabled={sendingBonus || !bonusAmount || !bonusNote}
               className="px-4 py-2 text-sm bg-purple-500 text-white rounded-lg hover:bg-purple-600 disabled:opacity-50">
               {sendingBonus ? 'Crediting...' : 'Credit Bonus'}
+            </button>
+          </div>
+        </Modal>
+      )}
+
+      {/* Adjust Wallet Modal — mirrors the partner Manual adjustment */}
+      {adjustModal && (
+        <Modal title={`Adjust Wallet — ${adjustModal.name}`} onClose={() => setAdjustModal(null)}>
+          <div className="mb-3">
+            <label className="block text-sm font-medium text-slate-700 mb-1">Amount (₹) *</label>
+            <input
+              type="number" min="1"
+              className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-orange-400"
+              value={adjustAmount} onChange={(e) => setAdjustAmount(e.target.value)} placeholder="100"
+            />
+          </div>
+          <div className="mb-4">
+            <label className="block text-sm font-medium text-slate-700 mb-1">Reason *</label>
+            <input
+              type="text"
+              className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-orange-400"
+              value={adjustReason} onChange={(e) => setAdjustReason(e.target.value)} placeholder="e.g. Goodwill credit for failed delivery"
+            />
+          </div>
+          <p className="text-xs text-slate-500 mb-4">
+            For corrections and goodwill credits. Removing more than the balance is
+            allowed — the wallet goes negative until they settle. The reason goes on
+            the ledger row.
+          </p>
+          <div className="flex gap-2 justify-end">
+            <button onClick={() => setAdjustModal(null)} className="px-4 py-2 text-sm text-slate-600 hover:bg-slate-100 rounded-lg">Cancel</button>
+            <button onClick={() => adjustWallet(-1)} disabled={adjusting || !adjustAmount || !adjustReason.trim()}
+              className="px-4 py-2 text-sm bg-white border border-red-200 text-red-600 rounded-lg hover:bg-red-50 disabled:opacity-50">
+              {adjusting ? 'Saving...' : 'Remove'}
+            </button>
+            <button onClick={() => adjustWallet(1)} disabled={adjusting || !adjustAmount || !adjustReason.trim()}
+              className="px-4 py-2 text-sm bg-green-600 text-white rounded-lg hover:bg-green-700 disabled:opacity-50">
+              {adjusting ? 'Saving...' : 'Add'}
             </button>
           </div>
         </Modal>
