@@ -60,6 +60,7 @@ export default function NotificationsPage() {
   const [pickedId, setPickedId] = useState('');
 
   const [sending, setSending] = useState(false);
+  const [confirming, setConfirming] = useState(false);
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const [result, setResult] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -140,7 +141,7 @@ export default function NotificationsPage() {
       setError(`No push-enabled ${noun}s match this audience`);
       return;
     }
-    if (!confirm(`Send "${t}" to ${audience.length} ${plural}? This cannot be undone.`)) return;
+    setConfirming(false);
 
     setSending(true);
     setError(null);
@@ -357,17 +358,41 @@ export default function NotificationsPage() {
             </div>
           )}
 
-          <button
-            onClick={send}
-            disabled={sending || !title.trim() || !body.trim() || audience.length === 0}
-            className="w-full rounded-lg bg-orange-500 px-4 py-2.5 text-sm font-semibold text-white hover:bg-orange-600 disabled:opacity-50"
-          >
-            {progress
-              ? `Sending ${progress.done}/${progress.total}…`
-              : sending
-              ? 'Sending…'
-              : `Send to ${audience.length} ${plural}`}
-          </button>
+          {confirming ? (
+            <div className="space-y-2">
+              <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800">
+                Send &quot;{title.trim()}&quot; to {audience.length} {plural}? This cannot be undone.
+              </div>
+              <div className="flex gap-2">
+                <button
+                  onClick={send}
+                  disabled={sending}
+                  className="flex-1 rounded-lg bg-orange-500 px-4 py-2.5 text-sm font-semibold text-white hover:bg-orange-600 disabled:opacity-50"
+                >
+                  {sending ? 'Sending…' : 'Yes, send now'}
+                </button>
+                <button
+                  onClick={() => setConfirming(false)}
+                  disabled={sending}
+                  className="flex-1 rounded-lg border border-slate-300 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          ) : (
+            <button
+              onClick={() => setConfirming(true)}
+              disabled={sending || !title.trim() || !body.trim() || audience.length === 0}
+              className="w-full rounded-lg bg-orange-500 px-4 py-2.5 text-sm font-semibold text-white hover:bg-orange-600 disabled:opacity-50"
+            >
+              {progress
+                ? `Sending ${progress.done}/${progress.total}…`
+                : sending
+                ? 'Sending…'
+                : `Send to ${audience.length} ${plural}`}
+            </button>
+          )}
         </div>
 
         <div className="rounded-xl border border-slate-200 bg-white p-5">
