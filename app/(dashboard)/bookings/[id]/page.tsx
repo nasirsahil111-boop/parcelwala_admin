@@ -85,7 +85,7 @@ export default function BookingDetailPage() {
   async function fetchRiders() {
     try {
       const res = await apiRequest<{ riders: any[] }>('/admin/riders');
-      setRiders((res.riders || res as any).filter((r: any) => r.isActive));
+      setRiders((res.riders || res as any).filter((r: any) => r.isActive && r.isOnline));
     } catch {}
   }
 
@@ -235,7 +235,7 @@ export default function BookingDetailPage() {
               <Row label="Name" value={booking.riderName || booking.riderId} />
               {booking.riderPhone && <Row label="Phone" value={booking.riderPhone} />}
               <div className="pt-2 flex gap-2 flex-wrap">
-                <button onClick={() => setAssignModal(true)} className="text-xs px-3 py-1.5 bg-blue-50 text-blue-600 rounded-lg hover:bg-blue-100 transition">
+                <button onClick={() => { fetchRiders(); setSelectedRider(''); setAssignModal(true); }} className="text-xs px-3 py-1.5 bg-blue-50 text-blue-600 rounded-lg hover:bg-blue-100 transition">
                   Reassign
                 </button>
                 <button onClick={unassignRider} className="text-xs px-3 py-1.5 bg-orange-50 text-orange-600 rounded-lg hover:bg-orange-100 transition">
@@ -246,7 +246,7 @@ export default function BookingDetailPage() {
           ) : (
             <>
               <div className="text-sm text-slate-400 mb-3">No rider assigned</div>
-              <button onClick={() => setAssignModal(true)} className="text-xs px-3 py-1.5 bg-blue-50 text-blue-600 rounded-lg hover:bg-blue-100 transition">
+              <button onClick={() => { fetchRiders(); setSelectedRider(''); setAssignModal(true); }} className="text-xs px-3 py-1.5 bg-blue-50 text-blue-600 rounded-lg hover:bg-blue-100 transition">
                 Assign Rider
               </button>
             </>
@@ -376,19 +376,36 @@ export default function BookingDetailPage() {
 
       {assignModal && (
         <Modal title="Assign Rider" onClose={() => setAssignModal(false)}>
-          <label className="block text-sm font-medium text-slate-700 mb-1">Select Rider</label>
-          <select
-            className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm mb-4 focus:outline-none focus:ring-2 focus:ring-orange-400"
-            value={selectedRider}
-            onChange={(e) => setSelectedRider(e.target.value)}
-          >
-            <option value="">— Choose rider —</option>
-            {riders.map((r) => (
-              <option key={r.userId || r.id} value={r.userId || r.id}>
-                {r.name} · {r.phone || r.phoneNumber}
-              </option>
-            ))}
-          </select>
+          {(() => {
+            const bookingCity = (booking.pickup?.city || booking.drop?.city || '').trim().toLowerCase();
+            const eligible = riders.filter((r) => !bookingCity || (r.city || '').trim().toLowerCase() === bookingCity);
+            return (
+              <>
+                <label className="block text-sm font-medium text-slate-700 mb-1">
+                  Select Rider {bookingCity ? `(${booking.pickup?.city || booking.drop?.city} · Online)` : '(Online)'}
+                </label>
+                <select
+                  className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm mb-4 focus:outline-none focus:ring-2 focus:ring-orange-400"
+                  value={selectedRider}
+                  onChange={(e) => setSelectedRider(e.target.value)}
+                >
+                  <option value="">— Choose rider —</option>
+                  {eligible.map((r) => (
+                    <option key={r.userId || r.id} value={r.userId || r.id}>
+                      {r.name} · {r.phone || r.phoneNumber}{r.city ? ` · ${r.city}` : ''} · Online
+                    </option>
+                  ))}
+                </select>
+                {eligible.length === 0 && (
+                  <p className="text-sm text-slate-500 mb-4">
+                    {bookingCity
+                      ? `Is city (${booking.pickup?.city || booking.drop?.city}) me abhi koi online rider nahi hai.`
+                      : 'Abhi koi online rider nahi hai.'}
+                  </p>
+                )}
+              </>
+            );
+          })()}
           <div className="flex gap-2 justify-end">
             <button onClick={() => setAssignModal(false)} className="px-4 py-2 text-sm text-slate-600 hover:bg-slate-100 rounded-lg">Cancel</button>
             <button onClick={assignRider} disabled={assigning || !selectedRider} className="px-4 py-2 text-sm bg-orange-500 text-white rounded-lg hover:bg-orange-600 disabled:opacity-50">
