@@ -7,20 +7,20 @@
  * of each other. Choosing the city first fixes all three: the map goes there,
  * the name comes from the city list, and the zones you see are that city's.
  *
- * Google Maps rather than OpenStreetMap because the people drawing these know
- * their city from Google Maps — the same landmarks, the same road names, the
- * same satellite view — and because its drawing tools give draggable vertices,
- * so a boundary can be corrected instead of restarted.
- *
- * Loaded from the CDN with a callback rather than through a wrapper package:
- * @react-google-maps/api has no stable React 19 release, and the imperative API
- * behind a ref is small enough not to need one.
+ * Leaflet + OpenStreetMap rather than Google Maps: Google needs an API key
+ * (and billing behind it) on every deployment, and when the key was missing
+ * this page could not draw at all. Leaflet needs no key, and the drawing
+ * tools are hand-rolled below — click to place boundary points, drag any
+ * point to correct it, drag a circle's edge to resize it — so a boundary can
+ * still be corrected instead of restarted. A satellite layer is offered for
+ * the same reason Google was: city edges read better from above.
  */
 
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiRequest } from '@/lib/api';
+import { dotIcon, loadLeaflet, satelliteLayer, streetLayer } from '@/lib/leaflet';
 import {
   hexesInBounds,
   hexKey,
@@ -98,53 +98,42 @@ const SERVICES: { key: Svc; label: string; hint: string }[] = [
 const governsLocal = (area: { serviceType?: Svc }) =>
   (area.serviceType || 'both') !== 'intercity';
 
-const MAPS_KEY = process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY;
-
 /** Ratlam — only used before a city is chosen, so the canvas is not blank. */
-const FALLBACK_CENTRE = { lat: 23.3315, lng: 75.0367 };
+const FALLBACK_CENTRE: [number, number] = [23.3315, 75.0367];
 
-let mapsPromise: Promise<any> | null = null;
+const DRAFT_COLOUR = '#0ea5e9';
 
-function loadGoogleMaps(): Promise<any> {
-  if (typeof window === 'undefined') {
-    return Promise.reject(new Error('Maps can only load in the browser'));
-  }
-  const w = window as any;
-  if (w.google?.maps?.drawing) return Promise.resolve(w.google);
-  if (mapsPromise) return mapsPromise;
-
-  mapsPromise = new Promise((resolve, reject) => {
-    if (!MAPS_KEY) {
-      reject(
-        new Error(
-          'NEXT_PUBLIC_GOOGLE_MAPS_API_KEY is not set for this deployment'
-        )
-      );
-      return;
-    }
-    const callback = '__parcelwalahMapsReady';
-    w[callback] = () => resolve(w.google);
-    const s = document.createElement('script');
-    s.src =
-      `https://maps.googleapis.com/maps/api/js?key=${MAPS_KEY}` +
-      `&libraries=drawing&v=weekly&loading=async&callback=${callback}`;
-    s.async = true;
-    s.onerror = () => {
-      mapsPromise = null;
-      reject(new Error('Could not load Google Maps'));
+/**
+ * The shape being drawn, kept in a ref because Leaflet owns the layers and
+ * React only needs to know one exists. `finished` separates a shape still
+ * being placed from one ready to name and save.
+ */
+type Draft =
+  | { kind: 'polygon'; group: any; markers: any[]; shape: any; finished: boolean }
+  | {
+      kind: 'circle';
+      group: any;
+      circle: any;
+      centreMarker: any;
+      edgeMarker: any;
+      finished: boolean;
     };
-    document.head.appendChild(s);
-  });
-  return mapsPromise;
+
+/** The point `metres` due east of a centre — where a circle's resize handle sits. */
+function eastOf(centre: { lat: number; lng: number }, metres: number) {
+  const dLon =
+    metres / (111320 * Math.cos((centre.lat * Math.PI) / 180));
+  return { lat: centre.lat, lng: centre.lng + dLon };
 }
 
 export default function ZonesPage() {
   const mapEl = useRef<HTMLDivElement | null>(null);
-  const gRef = useRef<any>(null);
+  const lRef = useRef<any>(null);
   const mapRef = useRef<any>(null);
-  const drawingMgrRef = useRef<any>(null);
   const savedShapesRef = useRef<any[]>([]);
-  const draftRef = useRef<any>(null);
+  const draftRef = useRef<Draft | null>(null);
+  /** Map event handlers are bound once, so they read the mode from a ref. */
+  const modeRef = useRef<Mode>('idle');
   /** The grid drawn over the current view, and the cells switched on. */
   const gridRef = useRef<any[]>([]);
   const paintedRef = useRef<any[]>([]);
@@ -206,63 +195,232 @@ export default function ZonesPage() {
     load();
   }, [load]);
 
-  // ── map ─────────────────────────────────────────────────────────────────────
+  // ── drawing helpers ───────────────────────────────────────────────────────
+  // Bound to the map once at init, so these read refs and setState only —
+  // never render-scope values that would go stale.
+
+  const redrawDraftPolygon = (draft: Extract<Draft, { kind: 'polygon' }>) => {
+    const L = lRef.current;
+    const pts = draft.markers.map((m) => m.getLatLng());
+    if (draft.shape) draft.group.removeLayer(draft.shape);
+    draft.shape =
+      pts.length >= 3
+        ? L.polygon(pts, {
+            color: DRAFT_COLOUR,
+            weight: 2,
+            fillColor: DRAFT_COLOUR,
+            fillOpacity: 0.2,
+          })
+        : pts.length === 2
+        ? L.polyline(pts, { color: DRAFT_COLOUR, weight: 2 })
+        : null;
+    if (draft.shape) draft.group.addLayer(draft.shape);
+    // Handles stay above the fill so they can always be grabbed.
+    draft.markers.forEach((m) => m.bringToFront());
+  };
+
+  const finishPolygon = () => {
+    const draft = draftRef.current;
+    if (!draft || draft.kind !== 'polygon' || draft.markers.length < 3) return;
+    draft.finished = true;
+    redrawDraftPolygon(draft);
+    setHasDraft(true);
+    // One shape at a time: drawing mode off the moment a shape lands, so a
+    // stray click cannot leave a second invisible overlay behind.
+    setMode('idle');
+  };
+
+  const addPolygonVertex = (latlng: any) => {
+    const L = lRef.current;
+    const map = mapRef.current;
+    if (!L || !map) return;
+    let draft = draftRef.current;
+    if (!draft || draft.kind !== 'polygon' || draft.finished) {
+      draft = {
+        kind: 'polygon',
+        group: L.layerGroup().addTo(map),
+        markers: [],
+        shape: null,
+        finished: false,
+      };
+      draftRef.current = draft;
+    }
+    const isFirst = draft.markers.length === 0;
+    const marker = L.marker(latlng, {
+      draggable: true,
+      icon: dotIcon(L, isFirst ? '#f97316' : DRAFT_COLOUR),
+    }).addTo(draft.group);
+    if (isFirst) {
+      // Clicking the first (orange) point closes the boundary.
+      marker.on('click', finishPolygon);
+    }
+    marker.on('drag', () => redrawDraftPolygon(draft as any));
+    marker.on('dragend', () => redrawDraftPolygon(draft as any));
+    draft.markers.push(marker);
+    redrawDraftPolygon(draft);
+  };
+
+  const syncCircleHandles = (draft: Extract<Draft, { kind: 'circle' }>) => {
+    const centre = draft.circle.getLatLng();
+    draft.centreMarker.setLatLng(centre);
+    draft.edgeMarker.setLatLng(eastOf(centre, draft.circle.getRadius()));
+  };
+
+  const startCircle = (latlng: any) => {
+    const L = lRef.current;
+    const map = mapRef.current;
+    if (!L || !map) return;
+    const group = L.layerGroup().addTo(map);
+    const circle = L.circle(latlng, {
+      radius: 1,
+      color: DRAFT_COLOUR,
+      weight: 2,
+      fillColor: DRAFT_COLOUR,
+      fillOpacity: 0.2,
+    }).addTo(group);
+    const centreMarker = L.marker(latlng, {
+      draggable: true,
+      icon: dotIcon(L, '#f97316'),
+    }).addTo(group);
+    const edgeMarker = L.marker(latlng, {
+      draggable: true,
+      icon: dotIcon(L, DRAFT_COLOUR),
+    }).addTo(group);
+    const draft: Draft = {
+      kind: 'circle',
+      group,
+      circle,
+      centreMarker,
+      edgeMarker,
+      finished: false,
+    };
+    draftRef.current = draft;
+
+    centreMarker.on('drag', () => {
+      circle.setLatLng(centreMarker.getLatLng());
+      syncCircleHandles(draft);
+    });
+    edgeMarker.on('drag', () => {
+      const r = map.distance(circle.getLatLng(), edgeMarker.getLatLng());
+      if (r > 20) circle.setRadius(r);
+    });
+    edgeMarker.on('dragend', () => syncCircleHandles(draft));
+
+    // Drag outwards from the centre to set the radius, like the old tool.
+    map.dragging.disable();
+    const onMove = (e: any) => {
+      const r = map.distance(latlng, e.latlng);
+      if (r > 1) circle.setRadius(r);
+      syncCircleHandles(draft);
+    };
+    const onUp = () => {
+      map.off('mousemove', onMove);
+      map.off('mouseup', onUp);
+      map.dragging.enable();
+      // A plain click still means "a radius around here" — give it a sane
+      // starting size the edge handle can then adjust.
+      if (circle.getRadius() < 50) circle.setRadius(1000);
+      syncCircleHandles(draft);
+      draft.finished = true;
+      setHasDraft(true);
+      setMode('idle');
+    };
+    map.on('mousemove', onMove);
+    map.on('mouseup', onUp);
+  };
+
+  // ── map ───────────────────────────────────────────────────────────────────
   useEffect(() => {
+    // The map section unmounts for intercity; when it comes back the div is
+    // new, so the map is rebuilt rather than left pointing at a dead node.
+    if (isIntercity) return;
     let cancelled = false;
-    loadGoogleMaps()
-      .then((google) => {
-        if (cancelled || !mapEl.current || mapRef.current) return;
-        gRef.current = google;
-        mapRef.current = new google.maps.Map(mapEl.current, {
-          center: FALLBACK_CENTRE,
-          zoom: 11,
-          mapTypeControl: true,
-          streetViewControl: false,
-          fullscreenControl: true,
-          // Satellite is genuinely useful here: boundaries get drawn along
-          // rivers, rail lines and the edge of built-up land, none of which
-          // read clearly on a road map.
-          mapTypeId: google.maps.MapTypeId.ROADMAP,
+    loadLeaflet()
+      .then((L) => {
+        if (cancelled || !mapEl.current) return;
+        if (mapRef.current && mapRef.current.getContainer() === mapEl.current) {
+          mapRef.current.invalidateSize();
+          return;
+        }
+        if (mapRef.current) {
+          mapRef.current.remove();
+          mapRef.current = null;
+          savedShapesRef.current = [];
+          gridRef.current = [];
+          setMapReady(false);
+        }
+        lRef.current = L;
+        const map = L.map(mapEl.current).setView(FALLBACK_CENTRE, 11);
+        const streets = streetLayer(L).addTo(map);
+        L.control
+          .layers({ Streets: streets, Satellite: satelliteLayer(L) })
+          .addTo(map);
+        map.on('click', (e: any) => {
+          if (modeRef.current === 'polygon') addPolygonVertex(e.latlng);
         });
+        map.on('dblclick', () => {
+          if (modeRef.current === 'polygon') finishPolygon();
+        });
+        map.on('mousedown', (e: any) => {
+          if (modeRef.current === 'circle' && e.originalEvent?.button === 0) {
+            startCircle(e.latlng);
+          }
+        });
+        mapRef.current = map;
         setMapReady(true);
+        // The container may have been sized after mount (fonts, banners).
+        setTimeout(() => map.invalidateSize(), 60);
       })
       .catch((e) => !cancelled && setMapError(e.message));
 
     return () => {
       cancelled = true;
     };
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isIntercity]);
 
   /** Move the map to the chosen city. */
   useEffect(() => {
-    const google = gRef.current;
     const map = mapRef.current;
-    if (!google || !map || !selectedCity) return;
+    if (!map || !selectedCity || !mapReady) return;
+    let cancelled = false;
 
     // Geocode rather than store coordinates on the city: the city record only
-    // carries a name, and a name is what an admin actually knows.
-    new google.maps.Geocoder().geocode(
-      // Built from the parts that exist. Cities are often stored without a
-      // state, and interpolating an empty one leaves a stray comma in the query.
-      { address: [selectedCity.name, selectedCity.state, 'India'].filter(Boolean).join(', ') },
-      (results: any[], status: string) => {
-        if (status !== 'OK' || !results?.[0]) return;
-        const geo = results[0].geometry;
-        // The viewport is the city's own extent, so the zoom lands on the city
-        // rather than on an arbitrary radius around its centre point.
-        if (geo.viewport) map.fitBounds(geo.viewport);
-        else map.setCenter(geo.location);
-      }
-    );
-  }, [selectedCity]);
+    // carries a name, and a name is what an admin actually knows. Nominatim
+    // is OpenStreetMap's own search — no key, same as the tiles.
+    const q = [selectedCity.name, selectedCity.state, 'India']
+      .filter(Boolean)
+      .join(', ');
+    fetch(
+      `https://nominatim.openstreetmap.org/search?format=json&limit=5&countrycodes=in&q=${encodeURIComponent(q)}`,
+      { headers: { Accept: 'application/json' } }
+    )
+      .then((r) => r.json())
+      .then((results: any[]) => {
+        if (cancelled || !results?.length) return;
+        // Nominatim often ranks the district boundary first (Ratlam district
+        // is far bigger than Ratlam city); the place result is the town the
+        // admin means, so it wins when present.
+        const hit =
+          results.find((r) => r.class === 'place') || results[0];
+        map.setView([Number(hit.lat), Number(hit.lon)], 12);
+      })
+      .catch(() => {
+        /* The map simply stays where it is; drawing still works. */
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedCity, mapReady]);
 
   /** Draw the zones that already exist. */
   useEffect(() => {
-    const google = gRef.current;
+    const L = lRef.current;
     const map = mapRef.current;
-    if (!google || !map) return;
+    if (!L || !map) return;
 
-    savedShapesRef.current.forEach((s) => s.setMap(null));
+    savedShapesRef.current.forEach((s) => s.remove());
     savedShapesRef.current = [];
 
     const visible = showOthers
@@ -275,97 +433,61 @@ export default function ZonesPage() {
       // gap at a boundary, distracting if they compete for attention.
       const colour = !mine ? '#94a3b8' : a.isActive ? '#f97316' : '#cbd5e1';
       const opts = {
-        map,
-        strokeColor: colour,
-        strokeWeight: mine ? 2 : 1,
-        strokeOpacity: mine ? 0.9 : 0.5,
+        color: colour,
+        weight: mine ? 2 : 1,
+        opacity: mine ? 0.9 : 0.5,
         fillColor: colour,
         fillOpacity: mine ? 0.15 : 0.05,
-        clickable: false,
-        zIndex: mine ? 2 : 1,
+        interactive: false,
       };
 
-      // A painted area is many rings, so Google draws it as one polygon with
-      // several paths — the gaps between cells close up and it reads as one
-      // shape rather than a scatter of tiles.
+      // A painted area is many rings; one polygon per cell in a group, so the
+      // gaps between cells close up and it reads as one shape.
       if (a.type === 'hexes' && a.cells?.length) {
-        savedShapesRef.current.push(
-          new google.maps.Polygon({
-            ...opts,
-            paths: a.cells.map((cell) =>
-              cell.points.map((p) => ({ lat: p.lat, lng: p.lon }))
-            ),
-          })
-        );
+        const group = L.layerGroup(
+          a.cells.map((cell) =>
+            L.polygon(
+              cell.points.map((p) => [p.lat, p.lon]),
+              opts
+            )
+          )
+        ).addTo(map);
+        savedShapesRef.current.push(group);
         return;
       }
 
       const shape =
         a.type === 'polygon' && a.polygon?.length
-          ? new google.maps.Polygon({
+          ? L.polygon(
+              a.polygon.map((p) => [p.lat, p.lon]),
+              opts
+            )
+          : L.circle([a.lat, a.lon], {
               ...opts,
-              paths: a.polygon.map((p) => ({ lat: p.lat, lng: p.lon })),
-            })
-          : new google.maps.Circle({
-              ...opts,
-              center: { lat: a.lat, lng: a.lon },
               radius: (a.radiusKm || 0) * 1000,
             });
 
+      shape.addTo(map);
       savedShapesRef.current.push(shape);
     });
   }, [areas, city, svc, showOthers, mapReady]);
 
-  /** Turn the drawing tool on and off. */
+  /** Keep the map's behaviour in step with the drawing mode. */
   useEffect(() => {
-    const google = gRef.current;
+    modeRef.current = mode;
     const map = mapRef.current;
-    if (!google || !map) return;
-
-    if (!drawingMgrRef.current) {
-      const mgr = new google.maps.drawing.DrawingManager({
-        drawingControl: false,
-        polygonOptions: {
-          strokeColor: '#0ea5e9',
-          strokeWeight: 2,
-          fillColor: '#0ea5e9',
-          fillOpacity: 0.2,
-          // Editable and draggable so a boundary can be nudged into place.
-          // Getting a city edge right on the first click is not realistic.
-          editable: true,
-          draggable: true,
-        },
-        circleOptions: {
-          strokeColor: '#0ea5e9',
-          strokeWeight: 2,
-          fillColor: '#0ea5e9',
-          fillOpacity: 0.2,
-          editable: true,
-          draggable: true,
-        },
-      });
-      mgr.setMap(map);
-      google.maps.event.addListener(mgr, 'overlaycomplete', (e: any) => {
-        draftRef.current?.setMap(null);
-        draftRef.current = e.overlay;
-        setHasDraft(true);
-        // One shape at a time: drawing mode off the moment a shape lands, so a
-        // stray click cannot leave a second invisible overlay behind.
-        mgr.setDrawingMode(null);
-        setMode('idle');
-      });
-      drawingMgrRef.current = mgr;
+    if (!map) return;
+    map.getContainer().style.cursor = mode === 'idle' ? '' : 'crosshair';
+    // Double-click closes a boundary; it must not also zoom.
+    if (mode === 'polygon') map.doubleClickZoom.disable();
+    else map.doubleClickZoom.enable();
+    // Switching tools mid-shape discards the unfinished shape, as the old
+    // drawing tool did — a half-placed boundary is never saved by accident.
+    const draft = draftRef.current;
+    if (draft && !draft.finished && mode !== (draft.kind === 'polygon' ? 'polygon' : 'circle')) {
+      draft.group.remove();
+      draftRef.current = null;
     }
-
-    const mgr = drawingMgrRef.current;
-    mgr.setOptions({
-      drawingMode:
-        mode === 'polygon'
-          ? google.maps.drawing.OverlayType.POLYGON
-          : mode === 'circle'
-          ? google.maps.drawing.OverlayType.CIRCLE
-          : null,
-    });
   }, [mode, mapReady]);
 
   /**
@@ -374,12 +496,12 @@ export default function ZonesPage() {
    * painting stays instant.
    */
   useEffect(() => {
-    const google = gRef.current;
+    const L = lRef.current;
     const map = mapRef.current;
-    if (!google || !map) return;
+    if (!L || !map) return;
 
     const clearGrid = () => {
-      gridRef.current.forEach((g) => g.poly.setMap(null));
+      gridRef.current.forEach((g) => g.poly.remove());
       gridRef.current = [];
     };
 
@@ -390,21 +512,20 @@ export default function ZonesPage() {
     }
 
     const style = (key: string) => ({
-      strokeColor: paintedRef.current.includes(key) ? '#F97316' : '#94A3B8',
-      strokeOpacity: paintedRef.current.includes(key) ? 0.9 : 0.35,
-      strokeWeight: 1,
+      color: paintedRef.current.includes(key) ? '#F97316' : '#94A3B8',
+      opacity: paintedRef.current.includes(key) ? 0.9 : 0.35,
+      weight: 1,
       fillColor: '#F97316',
       fillOpacity: paintedRef.current.includes(key) ? 0.35 : 0.02,
     });
 
     const draw = () => {
       const b = map.getBounds();
-      if (!b) return;
       const sw = b.getSouthWest();
       const ne = b.getNorthEast();
       const cells = hexesInBounds(
-        { lat: sw.lat(), lon: sw.lng() },
-        { lat: ne.lat(), lon: ne.lng() },
+        { lat: sw.lat, lon: sw.lng },
+        { lat: ne.lat, lon: ne.lng },
         hexSizeKm,
         MAX_GRID_CELLS + 1
       );
@@ -418,14 +539,12 @@ export default function ZonesPage() {
 
       for (const h of cells) {
         const key = hexKey(h);
-        const poly = new google.maps.Polygon({
-          map,
-          paths: hexRing(h, hexSizeKm).map((pt) => ({ lat: pt.lat, lng: pt.lon })),
-          clickable: true,
-          zIndex: 5,
-          ...style(key),
-        });
-        poly.addListener('click', () => {
+        const poly = L.polygon(
+          hexRing(h, hexSizeKm).map((pt) => [pt.lat, pt.lon]),
+          { ...style(key) }
+        ).addTo(map);
+        poly.on('click', () => {
+          const on = !paintedRef.current.includes(key);
           setPainted((prev) => {
             const next = new Set(prev);
             if (next.has(key)) next.delete(key);
@@ -434,10 +553,9 @@ export default function ZonesPage() {
             return next;
           });
           // Restyled here rather than on a redraw, so a tap lands immediately.
-          const on = !paintedRef.current.includes(key);
-          poly.setOptions({
-            strokeColor: on ? '#F97316' : '#94A3B8',
-            strokeOpacity: on ? 0.9 : 0.35,
+          poly.setStyle({
+            color: on ? '#F97316' : '#94A3B8',
+            opacity: on ? 0.9 : 0.35,
             fillOpacity: on ? 0.35 : 0.02,
           });
         });
@@ -446,9 +564,9 @@ export default function ZonesPage() {
     };
 
     draw();
-    const idle = map.addListener('idle', draw);
+    map.on('moveend zoomend', draw);
     return () => {
-      google.maps.event.removeListener(idle);
+      map.off('moveend zoomend', draw);
       clearGrid();
     };
   }, [mode, hexSizeKm, mapReady]);
@@ -459,7 +577,7 @@ export default function ZonesPage() {
   }, [painted]);
 
   const clearDraft = () => {
-    draftRef.current?.setMap(null);
+    draftRef.current?.group.remove();
     draftRef.current = null;
     setPainted(new Set());
     paintedRef.current = [];
@@ -467,11 +585,9 @@ export default function ZonesPage() {
     setMode('idle');
     setName('');
     setError(null);
-    drawingMgrRef.current?.setDrawingMode(null);
   };
 
   const save = async () => {
-    const google = gRef.current;
     const shape = draftRef.current;
     if (!city) {
       setError('Choose a service city first');
@@ -518,30 +634,29 @@ export default function ZonesPage() {
       return;
     }
 
-    if (!google || !shape) return;
+    if (!shape || !shape.finished) return;
 
     // Read the shape now, not when it was drawn — it stays editable until save,
     // and the dragged version is the one the admin means.
-    const isCircle = typeof shape.getRadius === 'function';
     let body: Record<string, unknown>;
 
-    if (isCircle) {
-      const c = shape.getCenter();
+    if (shape.kind === 'circle') {
+      const c = shape.circle.getLatLng();
       body = {
         name: name.trim(),
         city,
         type: 'circle',
-        lat: c.lat(),
-        lon: c.lng(),
-        radiusKm: Math.round((shape.getRadius() / 1000) * 100) / 100,
+        lat: c.lat,
+        lon: c.lng,
+        radiusKm: Math.round((shape.circle.getRadius() / 1000) * 100) / 100,
         serviceType: 'hyperlocal',
         isActive: true,
       };
     } else {
-      const path: Pt[] = shape
-        .getPath()
-        .getArray()
-        .map((ll: any) => ({ lat: ll.lat(), lon: ll.lng() }));
+      const path: Pt[] = shape.markers.map((m) => {
+        const ll = m.getLatLng();
+        return { lat: ll.lat, lon: ll.lng };
+      });
       if (path.length < 3) {
         setError('A drawn area needs at least 3 points');
         return;
@@ -949,9 +1064,9 @@ export default function ZonesPage() {
             </button>
             <p className="text-sm text-sky-900">
               {mode === 'polygon'
-                ? 'Click around the boundary, then click the first point to close it.'
+                ? 'Click around the boundary, then click the orange first point (or double-click) to close it. Drag any point to adjust.'
                 : mode === 'circle'
-                ? 'Drag from the centre outwards to set the radius.'
+                ? 'Drag from the centre outwards to set the radius — or just click, then drag the edge handle.'
                 : mode === 'hexes'
                 ? 'Tap cells to switch them on. Tap again to remove. The area is whatever you cover.'
                 : 'Painting cells is the quickest — no lines to place, and a wrong tap is just another tap.'}
@@ -992,7 +1107,7 @@ export default function ZonesPage() {
             <p className="text-sm text-sky-900">
               {painted.size > 0
                 ? `${painted.size} cell${painted.size === 1 ? '' : 's'} selected — keep tapping to adjust, then name it and save.`
-                : 'Drag the shape or its points to adjust, then name it and save.'}
+                : 'Drag the points to adjust the boundary, then name it and save.'}
             </p>
             <div className="grid gap-2 sm:grid-cols-[1fr_auto_auto]">
               <input
