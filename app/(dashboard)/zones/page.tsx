@@ -159,10 +159,19 @@ export default function ZonesPage() {
   const [routes, setRoutes] = useState<Route[]>([]);
   const [newRoute, setNewRoute] = useState({ to: '', baseFare: '', heavyFare: '', gst: '18' });
   const [savingRoute, setSavingRoute] = useState(false);
+  /** Id of the saved area loaded into the editor, or null for a new area. */
+  const [editingId, setEditingId] = useState<string | null>(null);
+  /** City whose geocode-centring should be skipped once (edit fits its own bounds). */
+  const skipGeocodeRef = useRef<string | null>(null);
 
   const selectedCity = useMemo(
     () => cities.find((c) => c.name === city) || null,
     [cities, city]
+  );
+
+  const editingArea = useMemo(
+    () => areas.find((a) => a.id === editingId) || null,
+    [areas, editingId]
   );
 
   const cityAreas = useMemo(
@@ -230,12 +239,65 @@ export default function ZonesPage() {
     setMode('idle');
   };
 
+  const makeVertexMarker = (
+    draft: Extract<Draft, { kind: 'polygon' }>,
+    latlng: any,
+    isFirst: boolean
+  ) => {
+    const L = lRef.current;
+    const marker = L.marker(latlng, {
+      draggable: true,
+      icon: dotIcon(L, isFirst ? '#f97316' : DRAFT_COLOUR),
+    }).addTo(draft.group);
+    if (isFirst) {
+      // Clicking the first (orange) point closes the boundary.
+      marker.on('click', finishPolygon);
+    }
+    marker.on('drag', () => redrawDraftPolygon(draft));
+    marker.on('dragend', () => redrawDraftPolygon(draft));
+    return marker;
+  };
+
+  /** Index after which a new point least distorts a finished boundary. */
+  const nearestSegmentIndex = (markers: any[], latlng: any) => {
+    const pts = markers.map((m) => m.getLatLng());
+    let best = pts.length - 1;
+    let bestDist = Infinity;
+    for (let i = 0; i < pts.length; i++) {
+      const a = pts[i];
+      const b = pts[(i + 1) % pts.length];
+      const dx = b.lng - a.lng;
+      const dy = b.lat - a.lat;
+      const len2 = dx * dx + dy * dy || 1e-12;
+      const t = Math.max(
+        0,
+        Math.min(1, ((latlng.lng - a.lng) * dx + (latlng.lat - a.lat) * dy) / len2)
+      );
+      const px = a.lng + t * dx - latlng.lng;
+      const py = a.lat + t * dy - latlng.lat;
+      const d = px * px + py * py;
+      if (d < bestDist) {
+        bestDist = d;
+        best = i;
+      }
+    }
+    return best;
+  };
+
   const addPolygonVertex = (latlng: any) => {
     const L = lRef.current;
     const map = mapRef.current;
     if (!L || !map) return;
     let draft = draftRef.current;
-    if (!draft || draft.kind !== 'polygon' || draft.finished) {
+    if (draft && draft.kind === 'polygon' && draft.finished) {
+      // Editing a saved boundary: a click inserts a point into the nearest
+      // edge instead of starting over, so the old shape can be expanded.
+      const at = nearestSegmentIndex(draft.markers, latlng) + 1;
+      draft.markers.splice(at, 0, makeVertexMarker(draft, latlng, false));
+      redrawDraftPolygon(draft);
+      return;
+    }
+    if (!draft || draft.kind !== 'polygon') {
       draft = {
         kind: 'polygon',
         group: L.layerGroup().addTo(map),
@@ -245,18 +307,9 @@ export default function ZonesPage() {
       };
       draftRef.current = draft;
     }
-    const isFirst = draft.markers.length === 0;
-    const marker = L.marker(latlng, {
-      draggable: true,
-      icon: dotIcon(L, isFirst ? '#f97316' : DRAFT_COLOUR),
-    }).addTo(draft.group);
-    if (isFirst) {
-      // Clicking the first (orange) point closes the boundary.
-      marker.on('click', finishPolygon);
-    }
-    marker.on('drag', () => redrawDraftPolygon(draft as any));
-    marker.on('dragend', () => redrawDraftPolygon(draft as any));
-    draft.markers.push(marker);
+    draft.markers.push(
+      makeVertexMarker(draft, latlng, draft.markers.length === 0)
+    );
     redrawDraftPolygon(draft);
   };
 
@@ -266,13 +319,12 @@ export default function ZonesPage() {
     draft.edgeMarker.setLatLng(eastOf(centre, draft.circle.getRadius()));
   };
 
-  const startCircle = (latlng: any) => {
+  const makeCircleDraft = (latlng: any, radius: number, finished: boolean) => {
     const L = lRef.current;
     const map = mapRef.current;
-    if (!L || !map) return;
     const group = L.layerGroup().addTo(map);
     const circle = L.circle(latlng, {
-      radius: 1,
+      radius,
       color: DRAFT_COLOUR,
       weight: 2,
       fillColor: DRAFT_COLOUR,
@@ -286,13 +338,13 @@ export default function ZonesPage() {
       draggable: true,
       icon: dotIcon(L, DRAFT_COLOUR),
     }).addTo(group);
-    const draft: Draft = {
+    const draft: Extract<Draft, { kind: 'circle' }> = {
       kind: 'circle',
       group,
       circle,
       centreMarker,
       edgeMarker,
-      finished: false,
+      finished,
     };
     draftRef.current = draft;
 
@@ -305,6 +357,15 @@ export default function ZonesPage() {
       if (r > 20) circle.setRadius(r);
     });
     edgeMarker.on('dragend', () => syncCircleHandles(draft));
+    syncCircleHandles(draft);
+    return draft;
+  };
+
+  const startCircle = (latlng: any) => {
+    const map = mapRef.current;
+    if (!lRef.current || !map) return;
+    const draft = makeCircleDraft(latlng, 1, false);
+    const { circle } = draft;
 
     // Drag outwards from the centre to set the radius, like the old tool.
     map.dragging.disable();
@@ -350,7 +411,17 @@ export default function ZonesPage() {
           setMapReady(false);
         }
         lRef.current = L;
-        const map = L.map(mapEl.current).setView(FALLBACK_CENTRE, 11);
+        // Wheel zoom starts off so scrolling the page past the map is never
+        // trapped by it; a click into the map turns wheel zoom on, leaving
+        // the map turns it back off. Buttons and pinch always work.
+        const map = L.map(mapEl.current, { scrollWheelZoom: false }).setView(
+          FALLBACK_CENTRE,
+          11
+        );
+        map.on('click', () => map.scrollWheelZoom.enable());
+        map
+          .getContainer()
+          .addEventListener('mouseleave', () => map.scrollWheelZoom.disable());
         const streets = streetLayer(L).addTo(map);
         L.control
           .layers({ Streets: streets, Satellite: satelliteLayer(L) })
@@ -383,6 +454,10 @@ export default function ZonesPage() {
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !selectedCity || !mapReady) return;
+    if (skipGeocodeRef.current === selectedCity.name) {
+      skipGeocodeRef.current = null;
+      return;
+    }
     let cancelled = false;
 
     // Geocode rather than store coordinates on the city: the city record only
@@ -428,6 +503,9 @@ export default function ZonesPage() {
       : areas.filter((a) => (a.city || '') === city && governsLocal(a));
 
     visible.forEach((a) => {
+      // The area being edited is shown as the editable draft instead, so the
+      // old and new boundaries never sit on top of each other.
+      if (a.id === editingId) return;
       const mine = (a.city || '') === city && governsLocal(a);
       // Other cities' zones stay on the map but recede — useful for spotting a
       // gap at a boundary, distracting if they compete for attention.
@@ -470,7 +548,7 @@ export default function ZonesPage() {
       shape.addTo(map);
       savedShapesRef.current.push(shape);
     });
-  }, [areas, city, svc, showOthers, mapReady]);
+  }, [areas, city, svc, showOthers, mapReady, editingId]);
 
   /** Keep the map's behaviour in step with the drawing mode. */
   useEffect(() => {
@@ -585,6 +663,85 @@ export default function ZonesPage() {
     setMode('idle');
     setName('');
     setError(null);
+    setEditingId(null);
+  };
+
+  /**
+   * Load a saved area back into the editor so its boundary can be corrected
+   * or expanded instead of deleted and redrawn from memory.
+   */
+  const startEdit = (a: Area) => {
+    const L = lRef.current;
+    const map = mapRef.current;
+    if (!L || !map) {
+      setError('Map is still loading — try Edit again in a moment');
+      return;
+    }
+    clearDraft();
+    setSvc('hyperlocal');
+    if (a.city && a.city !== city) skipGeocodeRef.current = a.city;
+    setCity(a.city || city);
+    setName(a.name || '');
+    setEditingId(a.id);
+    setError(null);
+
+    if (a.type === 'hexes' && (a.hexes?.length || a.cells?.length)) {
+      const size = a.hexSizeKm || 1.2;
+      setHexSizeKm(size);
+      // Older painted areas may only carry cell rings; the centre of a ring
+      // falls back into the same cell, so the selection can be recovered.
+      const keys = a.hexes?.length
+        ? a.hexes.map(hexKey)
+        : (a.cells || []).map((cell) => {
+            const n = cell.points.length || 1;
+            const centre = cell.points.reduce(
+              (acc, pt) => ({ lat: acc.lat + pt.lat / n, lon: acc.lon + pt.lon / n }),
+              { lat: 0, lon: 0 }
+            );
+            return hexKey(pointToHex(centre, size));
+          });
+      setPainted(new Set(keys));
+      paintedRef.current = keys;
+      setHasDraft(true);
+      setMode('hexes');
+      const pts = (a.cells || []).flatMap((c) =>
+        c.points.map((pt) => [pt.lat, pt.lon])
+      );
+      if (pts.length) map.fitBounds(L.latLngBounds(pts).pad(0.15));
+      return;
+    }
+
+    if (a.type === 'polygon' && a.polygon?.length) {
+      const draft: Extract<Draft, { kind: 'polygon' }> = {
+        kind: 'polygon',
+        group: L.layerGroup().addTo(map),
+        markers: [],
+        shape: null,
+        finished: true,
+      };
+      draftRef.current = draft;
+      a.polygon.forEach((pt, i) =>
+        draft.markers.push(makeVertexMarker(draft, [pt.lat, pt.lon], i === 0))
+      );
+      redrawDraftPolygon(draft);
+      setHasDraft(true);
+      // Polygon mode stays on so a click inserts a point into the boundary.
+      setMode('polygon');
+      map.fitBounds(
+        L.latLngBounds(a.polygon.map((pt) => [pt.lat, pt.lon])).pad(0.15)
+      );
+      return;
+    }
+
+    // Circle (also the fallback for very old areas with no type).
+    const draft = makeCircleDraft(
+      [a.lat, a.lon],
+      Math.max(50, (a.radiusKm || 1) * 1000),
+      true
+    );
+    setHasDraft(true);
+    setMode('idle');
+    map.fitBounds(draft.circle.getBounds().pad(0.15));
   };
 
   const save = async () => {
@@ -609,20 +766,23 @@ export default function ZonesPage() {
       setSaving(true);
       setError(null);
       try {
-        await apiRequest('/admin/service-areas', {
-          method: 'POST',
-          body: JSON.stringify({
-            name: name.trim(),
-            city,
-            serviceType: 'hyperlocal',
-            type: 'hexes',
-            // Wrapped per ring: Firestore rejects arrays of arrays.
-            cells: hexes.map((h) => ({ points: hexRing(h, hexSizeKm) })),
-            hexes,
-            hexSizeKm,
-            isActive: true,
-          }),
-        });
+        await apiRequest(
+          editingId ? `/admin/service-areas/${editingId}` : '/admin/service-areas',
+          {
+            method: editingId ? 'PATCH' : 'POST',
+            body: JSON.stringify({
+              name: name.trim(),
+              city,
+              serviceType: editingArea?.serviceType || 'hyperlocal',
+              type: 'hexes',
+              // Wrapped per ring: Firestore rejects arrays of arrays.
+              cells: hexes.map((h) => ({ points: hexRing(h, hexSizeKm) })),
+              hexes,
+              hexSizeKm,
+              isActive: editingArea ? editingArea.isActive : true,
+            }),
+          }
+        );
         clearDraft();
         setMode('idle');
         await load();
@@ -649,8 +809,8 @@ export default function ZonesPage() {
         lat: c.lat,
         lon: c.lng,
         radiusKm: Math.round((shape.circle.getRadius() / 1000) * 100) / 100,
-        serviceType: 'hyperlocal',
-        isActive: true,
+        serviceType: editingArea?.serviceType || 'hyperlocal',
+        isActive: editingArea ? editingArea.isActive : true,
       };
     } else {
       const path: Pt[] = shape.markers.map((m) => {
@@ -661,16 +821,26 @@ export default function ZonesPage() {
         setError('A drawn area needs at least 3 points');
         return;
       }
-      body = { name: name.trim(), city, serviceType: 'hyperlocal', type: 'polygon', polygon: path, isActive: true };
+      body = {
+        name: name.trim(),
+        city,
+        serviceType: editingArea?.serviceType || 'hyperlocal',
+        type: 'polygon',
+        polygon: path,
+        isActive: editingArea ? editingArea.isActive : true,
+      };
     }
 
     setSaving(true);
     setError(null);
     try {
-      await apiRequest('/admin/service-areas', {
-        method: 'POST',
-        body: JSON.stringify(body),
-      });
+      await apiRequest(
+        editingId ? `/admin/service-areas/${editingId}` : '/admin/service-areas',
+        {
+          method: editingId ? 'PATCH' : 'POST',
+          body: JSON.stringify(body),
+        }
+      );
       clearDraft();
       await load();
     } catch (e: any) {
@@ -797,6 +967,11 @@ export default function ZonesPage() {
             <select
               value={city}
               onChange={(e) => {
+                if (
+                  editingId &&
+                  !confirm('Editing is in progress. Switch city and discard the changes?')
+                )
+                  return;
                 clearDraft();
                 setCity(e.target.value);
               }}
@@ -855,6 +1030,12 @@ export default function ZonesPage() {
               key={o.key}
               disabled={!city}
               onClick={() => {
+                if (
+                  editingId &&
+                  o.key !== svc &&
+                  !confirm('Editing is in progress. Switch service and discard the changes?')
+                )
+                  return;
                 clearDraft();
                 setSvc(o.key);
               }}
@@ -1105,7 +1286,13 @@ export default function ZonesPage() {
         ) : (
           <div className="space-y-3">
             <p className="text-sm text-sky-900">
-              {painted.size > 0
+              {editingArea
+                ? `Editing "${editingArea.name}" — ${
+                    painted.size > 0
+                      ? 'tap cells to add or remove ground'
+                      : 'drag the points to expand or correct the boundary, click the map to add a point'
+                  }, then save changes.`
+                : painted.size > 0
                 ? `${painted.size} cell${painted.size === 1 ? '' : 's'} selected — keep tapping to adjust, then name it and save.`
                 : 'Drag the points to adjust the boundary, then name it and save.'}
             </p>
@@ -1120,14 +1307,14 @@ export default function ZonesPage() {
                 onClick={clearDraft}
                 className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700"
               >
-                Discard
+                {editingId ? 'Cancel edit' : 'Discard'}
               </button>
               <button
                 onClick={save}
                 disabled={saving || !name.trim()}
                 className="rounded-lg bg-sky-600 px-5 py-2 text-sm font-semibold text-white disabled:opacity-50"
               >
-                {saving ? 'Saving…' : `Save to ${city}`}
+                {saving ? 'Saving…' : editingId ? 'Save changes' : `Save to ${city}`}
               </button>
             </div>
           </div>
@@ -1145,7 +1332,7 @@ export default function ZonesPage() {
         <div className="relative">
           <div
             ref={mapEl}
-            className="h-[520px] w-full rounded-xl border border-slate-200 bg-slate-100"
+            className="h-[300px] w-full rounded-xl border border-slate-200 bg-slate-100 sm:h-[360px]"
           />
           {!city && mapReady && (
             <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-xl bg-slate-900/35">
@@ -1184,7 +1371,10 @@ export default function ZonesPage() {
               </tr>
             ) : (
               listed.map((a) => (
-                <tr key={a.id} className="hover:bg-slate-50">
+                <tr
+                  key={a.id}
+                  className={a.id === editingId ? 'bg-sky-50' : 'hover:bg-slate-50'}
+                >
                   <td className="px-4 py-3 font-medium text-slate-900">{a.name}</td>
                   <td className="px-4 py-3 text-slate-600">{a.city || '—'}</td>
                   <td className="px-4 py-3 text-slate-600">
@@ -1205,16 +1395,25 @@ export default function ZonesPage() {
                       {a.isActive ? 'Active' : 'Inactive'}
                     </span>
                   </td>
-                  <td className="px-4 py-3 text-right">
+                  <td className="whitespace-nowrap px-4 py-3 text-right">
+                    <button
+                      onClick={() => startEdit(a)}
+                      disabled={a.id === editingId}
+                      className="mr-2 rounded-lg border border-sky-300 px-3 py-1.5 text-xs font-semibold text-sky-700 hover:bg-sky-50 disabled:cursor-default disabled:opacity-50"
+                    >
+                      {a.id === editingId ? 'Editing…' : 'Edit'}
+                    </button>
                     <button
                       onClick={() => toggle(a)}
+                      disabled={a.id === editingId}
                       className="mr-2 rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                     >
                       {a.isActive ? 'Disable' : 'Enable'}
                     </button>
                     <button
                       onClick={() => remove(a)}
-                      className="rounded-lg border border-rose-300 px-3 py-1.5 text-xs font-semibold text-rose-600 hover:bg-rose-50"
+                      disabled={a.id === editingId}
+                      className="rounded-lg border border-rose-300 px-3 py-1.5 text-xs font-semibold text-rose-600 hover:bg-rose-50 disabled:cursor-default disabled:opacity-50"
                     >
                       Delete
                     </button>
