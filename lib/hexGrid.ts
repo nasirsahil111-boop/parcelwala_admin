@@ -126,3 +126,87 @@ export function hexesInBounds(
 
 /** Roughly how wide a cell is on the ground, for the size picker's label. */
 export const hexWidthKm = (sizeKm: number) => sizeKm * Math.sqrt(3);
+
+/** Ray casting, same test the server uses for a drawn boundary. */
+export function pointInPolygon(p: Pt, polygon: Pt[]): boolean {
+  if (polygon.length < 3) return false;
+  let inside = false;
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const xi = polygon[i].lon;
+    const yi = polygon[i].lat;
+    const xj = polygon[j].lon;
+    const yj = polygon[j].lat;
+    const straddles = yi > p.lat !== yj > p.lat;
+    if (!straddles) continue;
+    const crossLon = ((xj - xi) * (p.lat - yi)) / (yj - yi) + xi;
+    if (p.lon < crossLon) inside = !inside;
+  }
+  return inside;
+}
+
+/**
+ * Convert a drawn boundary (line/points) into painted cells.
+ *
+ * A cell is kept when its centre or any corner falls inside the boundary, so
+ * conversion never shrinks coverage along the edge — it can only add the
+ * partial cells the line used to cut through.
+ */
+export function polygonToHexes(polygon: Pt[], sizeKm: number): Hex[] {
+  if (polygon.length < 3) return [];
+  const lats = polygon.map((p) => p.lat);
+  const lons = polygon.map((p) => p.lon);
+  const padLat = sizeKm / KM_PER_DEG_LAT;
+  const padLon = sizeKm / KM_PER_DEG_LON;
+  const candidates = hexesInBounds(
+    { lat: Math.min(...lats) - padLat, lon: Math.min(...lons) - padLon },
+    { lat: Math.max(...lats) + padLat, lon: Math.max(...lons) + padLon },
+    sizeKm,
+    100000
+  );
+  return candidates.filter((h) => {
+    if (pointInPolygon(hexCentre(h, sizeKm), polygon)) return true;
+    return hexRing(h, sizeKm).some((corner) => pointInPolygon(corner, polygon));
+  });
+}
+
+/** Convert a radius zone into painted cells, edge cells included. */
+export function circleToHexes(centre: Pt, radiusKm: number, sizeKm: number): Hex[] {
+  if (!(radiusKm > 0)) return [];
+  const reach = radiusKm + sizeKm;
+  const padLat = reach / KM_PER_DEG_LAT;
+  const padLon = reach / KM_PER_DEG_LON;
+  const candidates = hexesInBounds(
+    { lat: centre.lat - padLat, lon: centre.lon - padLon },
+    { lat: centre.lat + padLat, lon: centre.lon + padLon },
+    sizeKm,
+    100000
+  );
+  const c = toKm(centre);
+  return candidates.filter((h) => {
+    const hc = toKm(hexCentre(h, sizeKm));
+    const d = Math.hypot(hc.x - c.x, hc.y - c.y);
+    return d <= radiusKm + sizeKm * 0.5;
+  });
+}
+
+/**
+ * Pick the finest offered cell size that keeps a converted zone paintable —
+ * a few hundred cells at most, so the editor grid stays readable.
+ */
+export function convertAreaToHexes(
+  area: { type?: string; polygon?: Pt[]; lat: number; lon: number; radiusKm: number },
+  sizes: number[] = [0.6, 1.2, 2, 3.5],
+  maxCells = 400
+): { hexes: Hex[]; hexSizeKm: number } {
+  let fallback: { hexes: Hex[]; hexSizeKm: number } | null = null;
+  for (const sizeKm of sizes) {
+    const hexes =
+      area.type === 'polygon' && area.polygon?.length
+        ? polygonToHexes(area.polygon, sizeKm)
+        : circleToHexes({ lat: area.lat, lon: area.lon }, area.radiusKm || 0, sizeKm);
+    fallback = { hexes, hexSizeKm: sizeKm };
+    if (hexes.length > 0 && hexes.length <= maxCells) return fallback;
+    if (hexes.length === 0) continue;
+  }
+  return fallback ?? { hexes: [], hexSizeKm: sizes[0] };
+}

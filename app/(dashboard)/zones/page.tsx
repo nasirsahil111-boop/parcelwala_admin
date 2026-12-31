@@ -22,6 +22,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiRequest } from '@/lib/api';
 import { dotIcon, loadLeaflet, satelliteLayer, streetLayer } from '@/lib/leaflet';
 import {
+  convertAreaToHexes,
   hexesInBounds,
   hexKey,
   hexRing,
@@ -534,19 +535,18 @@ export default function ZonesPage() {
         return;
       }
 
-      const shape =
-        a.type === 'polygon' && a.polygon?.length
-          ? L.polygon(
-              a.polygon.map((p) => [p.lat, p.lon]),
-              opts
-            )
-          : L.circle([a.lat, a.lon], {
-              ...opts,
-              radius: (a.radiusKm || 0) * 1000,
-            });
-
-      shape.addTo(map);
-      savedShapesRef.current.push(shape);
+      // Purane line/radius zone bhi sirf hex cells me dikhte hain — line aur
+      // points map par nahi aate. Edit karne par yahi cells save hote hain.
+      const converted = convertAreaToHexes(a, HEX_SIZES);
+      const group = L.layerGroup(
+        converted.hexes.map((h) =>
+          L.polygon(
+            hexRing(h, converted.hexSizeKm).map((pt) => [pt.lat, pt.lon]),
+            opts
+          )
+        )
+      ).addTo(map);
+      savedShapesRef.current.push(group);
     });
   }, [areas, city, svc, showOthers, mapReady, editingId]);
 
@@ -711,41 +711,28 @@ export default function ZonesPage() {
       return;
     }
 
-    if (a.type === 'polygon' && a.polygon?.length) {
-      const draft: Extract<Draft, { kind: 'polygon' }> = {
-        kind: 'polygon',
-        group: L.layerGroup().addTo(map),
-        markers: [],
-        shape: null,
-        finished: true,
-      };
-      draftRef.current = draft;
-      a.polygon.forEach((pt, i) =>
-        draft.markers.push(makeVertexMarker(draft, [pt.lat, pt.lon], i === 0))
-      );
-      redrawDraftPolygon(draft);
-      setHasDraft(true);
-      // Polygon mode stays on so a click inserts a point into the boundary.
-      setMode('polygon');
-      map.fitBounds(
-        L.latLngBounds(a.polygon.map((pt) => [pt.lat, pt.lon])).pad(0.15)
-      );
+    // Line (polygon) ya radius wala purana zone: seedha hex cells me
+    // convert karke editor me kholo. Save karte hi line/points hat jayenge,
+    // sirf cells rahenge.
+    const converted = convertAreaToHexes(a, HEX_SIZES);
+    if (converted.hexes.length === 0) {
+      setError('Is zone ko hex me convert nahi kar paye — zone ka size check karo');
+      setEditingId(null);
       return;
     }
-
-    // Circle (also the fallback for very old areas with no type).
-    const draft = makeCircleDraft(
-      [a.lat, a.lon],
-      Math.max(50, (a.radiusKm || 1) * 1000),
-      true
-    );
+    setHexSizeKm(converted.hexSizeKm);
+    const keys = converted.hexes.map(hexKey);
+    setPainted(new Set(keys));
+    paintedRef.current = keys;
     setHasDraft(true);
-    setMode('idle');
-    map.fitBounds(draft.circle.getBounds().pad(0.15));
+    setMode('hexes');
+    const pts = converted.hexes.flatMap((h) =>
+      hexRing(h, converted.hexSizeKm).map((pt) => [pt.lat, pt.lon])
+    );
+    if (pts.length) map.fitBounds(L.latLngBounds(pts).pad(0.15));
   };
 
   const save = async () => {
-    const shape = draftRef.current;
     if (!city) {
       setError('Choose a service city first');
       return;
@@ -754,83 +741,13 @@ export default function ZonesPage() {
       setError('Give the area a name');
       return;
     }
-
-    // Painted cells: one ring per cell, so the server keeps doing the same
-    // point-in-polygon test and never has to know about a grid.
-    if (mode === 'hexes' || painted.size > 0) {
-      if (painted.size === 0) {
-        setError('Tap the map to select at least one cell');
-        return;
-      }
-      const hexes = [...painted].map(keyToHex);
-      setSaving(true);
-      setError(null);
-      try {
-        await apiRequest(
-          editingId ? `/admin/service-areas/${editingId}` : '/admin/service-areas',
-          {
-            method: editingId ? 'PATCH' : 'POST',
-            body: JSON.stringify({
-              name: name.trim(),
-              city,
-              serviceType: editingArea?.serviceType || 'hyperlocal',
-              type: 'hexes',
-              // Wrapped per ring: Firestore rejects arrays of arrays.
-              cells: hexes.map((h) => ({ points: hexRing(h, hexSizeKm) })),
-              hexes,
-              hexSizeKm,
-              isActive: editingArea ? editingArea.isActive : true,
-            }),
-          }
-        );
-        clearDraft();
-        setMode('idle');
-        await load();
-      } catch (e: any) {
-        setError(e.message || 'Could not save the area');
-      } finally {
-        setSaving(false);
-      }
+    if (painted.size === 0) {
+      setError('Map par cells tap karke area banao, phir Save dabao');
       return;
     }
-
-    if (!shape || !shape.finished) return;
-
-    // Read the shape now, not when it was drawn — it stays editable until save,
-    // and the dragged version is the one the admin means.
-    let body: Record<string, unknown>;
-
-    if (shape.kind === 'circle') {
-      const c = shape.circle.getLatLng();
-      body = {
-        name: name.trim(),
-        city,
-        type: 'circle',
-        lat: c.lat,
-        lon: c.lng,
-        radiusKm: Math.round((shape.circle.getRadius() / 1000) * 100) / 100,
-        serviceType: editingArea?.serviceType || 'hyperlocal',
-        isActive: editingArea ? editingArea.isActive : true,
-      };
-    } else {
-      const path: Pt[] = shape.markers.map((m) => {
-        const ll = m.getLatLng();
-        return { lat: ll.lat, lon: ll.lng };
-      });
-      if (path.length < 3) {
-        setError('A drawn area needs at least 3 points');
-        return;
-      }
-      body = {
-        name: name.trim(),
-        city,
-        serviceType: editingArea?.serviceType || 'hyperlocal',
-        type: 'polygon',
-        polygon: path,
-        isActive: editingArea ? editingArea.isActive : true,
-      };
-    }
-
+    // Sirf hex cells save hote hain. polygon: null bhejkar purani line
+    // server se bhi hatayi jati hai, taaki zone me sirf cells rahen.
+    const hexes = [...painted].map(keyToHex);
     setSaving(true);
     setError(null);
     try {
@@ -838,10 +755,22 @@ export default function ZonesPage() {
         editingId ? `/admin/service-areas/${editingId}` : '/admin/service-areas',
         {
           method: editingId ? 'PATCH' : 'POST',
-          body: JSON.stringify(body),
+          body: JSON.stringify({
+            name: name.trim(),
+            city,
+            serviceType: editingArea?.serviceType || 'hyperlocal',
+            type: 'hexes',
+            cells: hexes.map((h) => ({ points: hexRing(h, hexSizeKm) })),
+            hexes,
+            hexSizeKm,
+            polygon: null,
+            radiusKm: 0,
+            isActive: editingArea ? editingArea.isActive : true,
+          }),
         }
       );
       clearDraft();
+      setMode('idle');
       await load();
     } catch (e: any) {
       setError(e.message || 'Could not save the area');
@@ -1214,26 +1143,6 @@ export default function ZonesPage() {
         ) : !hasDraft && painted.size === 0 ? (
           <div className="flex flex-wrap items-center gap-2">
             <button
-              onClick={() => setMode(mode === 'polygon' ? 'idle' : 'polygon')}
-              className={`rounded-lg px-4 py-2 text-sm font-semibold ${
-                mode === 'polygon'
-                  ? 'bg-sky-600 text-white'
-                  : 'border border-sky-300 bg-white text-sky-700 hover:bg-sky-100'
-              }`}
-            >
-              Draw boundary
-            </button>
-            <button
-              onClick={() => setMode(mode === 'circle' ? 'idle' : 'circle')}
-              className={`rounded-lg px-4 py-2 text-sm font-semibold ${
-                mode === 'circle'
-                  ? 'bg-sky-600 text-white'
-                  : 'border border-sky-300 bg-white text-sky-700 hover:bg-sky-100'
-              }`}
-            >
-              Draw radius
-            </button>
-            <button
               onClick={() => setMode(mode === 'hexes' ? 'idle' : 'hexes')}
               className={`rounded-lg px-4 py-2 text-sm font-semibold ${
                 mode === 'hexes'
@@ -1241,16 +1150,12 @@ export default function ZonesPage() {
                   : 'border border-sky-300 bg-white text-sky-700 hover:bg-sky-100'
               }`}
             >
-              Paint cells
+              Paint cells (Hex)
             </button>
             <p className="text-sm text-sky-900">
-              {mode === 'polygon'
-                ? 'Click around the boundary, then click the orange first point (or double-click) to close it. Drag any point to adjust.'
-                : mode === 'circle'
-                ? 'Drag from the centre outwards to set the radius — or just click, then drag the edge handle.'
-                : mode === 'hexes'
-                ? 'Tap cells to switch them on. Tap again to remove. The area is whatever you cover.'
-                : 'Painting cells is the quickest — no lines to place, and a wrong tap is just another tap.'}
+              {mode === 'hexes'
+                ? 'Cells tap karke on karo, dobara tap se hat jayega. Neeche Save button hamesha dikhega.'
+                : 'Zone sirf hex cells se banta hai — line ya points nahi. Paint cells dabao aur map par cells chuno.'}
             </p>
 
             {mode === 'hexes' && (
@@ -1289,8 +1194,8 @@ export default function ZonesPage() {
               {editingArea
                 ? `Editing "${editingArea.name}" — ${
                     painted.size > 0
-                      ? 'tap cells to add or remove ground'
-                      : 'drag the points to expand or correct the boundary, click the map to add a point'
+                      ? 'cells tap karke area badhao ya ghatao'
+                      : 'cells tap karke area badhao ya ghatao'
                   }, then save changes.`
                 : painted.size > 0
                 ? `${painted.size} cell${painted.size === 1 ? '' : 's'} selected — keep tapping to adjust, then name it and save.`
@@ -1379,10 +1284,8 @@ export default function ZonesPage() {
                   <td className="px-4 py-3 text-slate-600">{a.city || '—'}</td>
                   <td className="px-4 py-3 text-slate-600">
                     {a.type === 'hexes'
-                      ? `Cells · ${a.cells?.length ?? 0}`
-                      : a.type === 'polygon'
-                      ? `Boundary · ${a.polygon?.length ?? 0} points`
-                      : `Radius · ${a.radiusKm} km`}
+                      ? `Hex cells · ${a.cells?.length ?? 0}`
+                      : 'Purana zone · Edit par hex banega'}
                   </td>
                   <td className="px-4 py-3">
                     <span
@@ -1424,6 +1327,42 @@ export default function ZonesPage() {
           </tbody>
         </table>
       </div>
+
+      {/* Save button hamesha screen ke neeche — map par kaam karte waqt
+          upar scroll karke dhundhna na pade. */}
+      {city && (mode === 'hexes' || painted.size > 0 || editingId) && (
+        <div className="fixed inset-x-0 bottom-0 z-[1000] border-t border-slate-200 bg-white/95 px-4 py-3 shadow-[0_-4px_16px_rgba(0,0,0,0.08)] backdrop-blur">
+          <div className="mx-auto flex max-w-5xl flex-wrap items-center gap-2">
+            <span className="text-sm text-slate-600">
+              {painted.size > 0
+                ? `${painted.size} hex cells chune hain`
+                : 'Map par cells tap karo'}
+              {editingArea ? ` · "${editingArea.name}" edit ho raha hai` : ''}
+            </span>
+            {error && <span className="text-sm text-rose-600">{error}</span>}
+            <div className="ml-auto flex gap-2">
+              <button
+                onClick={clearDraft}
+                className="rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-700"
+              >
+                {editingId ? 'Cancel edit' : 'Discard'}
+              </button>
+              <button
+                onClick={save}
+                disabled={saving || painted.size === 0 || !name.trim()}
+                className="rounded-lg bg-orange-500 px-6 py-2.5 text-sm font-bold text-white disabled:opacity-50"
+              >
+                {saving ? 'Saving…' : editingId ? 'Save changes' : `Save to ${city}`}
+              </button>
+            </div>
+            {!name.trim() && painted.size > 0 && (
+              <span className="w-full text-xs text-amber-700">
+                Save se pehle upar zone ka naam likho.
+              </span>
+            )}
+          </div>
+        </div>
+      )}
         </>
       )}
     </div>
