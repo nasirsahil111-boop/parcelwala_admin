@@ -760,7 +760,16 @@ export default function ZonesPage() {
             city,
             serviceType: editingArea?.serviceType || 'hyperlocal',
             type: 'hexes',
-            cells: hexes.map((h) => ({ points: hexRing(h, hexSizeKm) })),
+            // 6 decimal places is ~0.1 m on the ground - plenty for a zone
+            // edge, and it keeps a big painted zone's payload (and the
+            // stored document) far below the size limits that used to make
+            // Save fail on enlarged zones.
+            cells: hexes.map((h) => ({
+              points: hexRing(h, hexSizeKm).map((pt) => ({
+                lat: Math.round(pt.lat * 1e6) / 1e6,
+                lon: Math.round(pt.lon * 1e6) / 1e6,
+              })),
+            })),
             hexes,
             hexSizeKm,
             polygon: null,
@@ -1339,7 +1348,7 @@ export default function ZonesPage() {
                 : 'Map par cells tap karo'}
               {editingArea ? ` · "${editingArea.name}" edit ho raha hai` : ''}
             </span>
-            {error && <span className="text-sm text-rose-600">{error}</span>}
+            {error && <span className="w-full rounded-lg bg-rose-50 px-3 py-2 text-sm font-semibold text-rose-700">{error}</span>}
             <div className="ml-auto flex gap-2">
               <button
                 onClick={clearDraft}

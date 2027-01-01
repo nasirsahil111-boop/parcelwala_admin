@@ -2,7 +2,7 @@
 
 import { useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { apiRequest, setToken, setStoredUser } from '@/lib/api';
+import { apiRequest, setToken, setRefreshToken, setStoredUser } from '@/lib/api';
 
 export default function LoginPage() {
   const router = useRouter();
@@ -38,6 +38,7 @@ export default function LoginPage() {
       const res = await apiRequest<{
         user: { id: string; phoneNumber: string; name?: string; role: string };
         accessToken: string;
+        refreshToken?: string;
       }>('/auth/verify-otp', {
         method: 'POST',
         body: JSON.stringify({ phoneNumber: phone, otp: otp.trim() }),
@@ -49,6 +50,9 @@ export default function LoginPage() {
       }
 
       setToken(res.accessToken);
+      // Access token sirf 15 minute chalta hai; refresh token rakho taaki
+      // zone paint karte-karte session khatm ho to Save khud renew ho jaye.
+      if (res.refreshToken) setRefreshToken(res.refreshToken);
       setStoredUser(res.user);
       router.replace('/dashboard');
     } catch (e: any) {
